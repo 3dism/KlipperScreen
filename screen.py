@@ -773,8 +773,12 @@ class KlipperScreen(Gtk.Window):
 
     def state_paused(self):
         self.state_printing()
-        if self._config.get_main_config().getboolean("auto_open_extrude", fallback=True):
-            self.show_panel("extrude")
+        # 3DISM KS-PATCH-01: never auto-open the upstream `extrude` panel
+        # on pause. The auto_open_extrude=False [main] flag proved unreliable
+        # in practice (stale .pyc / fallback edge cases). Patching the source
+        # is decisive. Operator can manually navigate to qalam_filament if a
+        # filament change is needed; otherwise pause stays on themed job_status.
+        pass
 
     def state_printing(self):
         self.show_panel("job_status", remove_all=True)
@@ -879,8 +883,10 @@ class KlipperScreen(Gtk.Window):
             elif data.startswith("echo: "):
                 self.show_popup_message(data[6:], 1, from_ws=True)
             elif "!! Extrude below minimum temp" in data:
-                if self._cur_panels[-1] != "temperature":
-                    self.show_panel("temperature", extra=self.printer.get_stat("toolhead", "extruder"))
+                # 3DISM KS-PATCH-02: route to themed qalam_temperature instead
+                # of upstream `temperature` (which leaks unthemed KS look-and-feel).
+                if self._cur_panels[-1] not in ("temperature", "qalam_temperature"):
+                    self.show_panel("qalam_temperature")
                 self.show_popup_message(_("Temperature too low to extrude"))
                 return
             elif data.startswith("!! "):
