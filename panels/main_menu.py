@@ -1,319 +1,557 @@
+"""
+3DISM QALAM — Home Screen
+Bambu-lab inspired, green-on-black, clean cards.
+Copyright (C) 2025  3DISM
+"""
+
 import logging
 
 import gi
-
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib
+from gi.repository import Gtk, Gdk, GLib, Pango
 from panels.menu import Panel as MenuPanel
-from ks_includes.widgets.heatergraph import HeaterGraph
-from ks_includes.widgets.keypad import Keypad
-from ks_includes.KlippyGtk import find_widget
+
+try:
+    from ks_includes.sdbus_nm import SdbusNm
+    NETWORK_AVAILABLE = True
+except Exception:
+    NETWORK_AVAILABLE = False
+
+GREEN = "#22c55e"
+GREEN_DARK = "#16a34a"
+DIM = "#555"
+WHITE = "#e5e7eb"
+SUBTEXT = "#94a3b8"
+WARN = "#facc15"
+ERROR = "#ef4444"
+CARD_BG = "#1e1e1e"
+CARD_BG_HI = "#2a2a2a"
+CARD_BORDER = "#333"
+
+
+# ─── Global theme overrides — installed once at startup ────────────────────
+# Two responsibilities:
+#   1. Strip the white background that the base KS theme paints on bare
+#      Gtk.Label widgets (the "qalam-clear-bg" class flag).
+#   2. Re-skin every default `_gtk.Dialog(...)` popup so the KS-wide
+#      yes/no-style confirms (Save Z, Are you sure, etc.) match our theme
+#      instead of looking like stock KlipperScreen.
+# Registers at PRIORITY_USER so it wins against the active theme bundle.
+def _install_theme_overrides_once():
+    if getattr(_install_theme_overrides_once, "_done", False):
+        return
+    try:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(
+            # Per-label color helpers (mirror fine_tune/job_status set)
+            b"label.qalam-clear-bg, .qalam-clear-bg label {"
+            b"  background-color: transparent;"
+            b"  background-image: none;"
+            b"  box-shadow: none;"
+            b"  text-shadow: none;"
+            b"}"
+            # ── Dialog skin ──────────────────────────────────────────
+            # `.dialog` is the class KlippyGtk adds to every popup. The
+            # stock theme paints it with `@text-inv` (white) — we flip
+            # it to our card colour and tighten the border.
+            b".dialog, dialog, dialog window, dialog box, dialog viewport {"
+            b"  background-color: #1e1e1e;"
+            b"  background-image: none;"
+            b"  border: 1px solid #333;"
+            b"  border-radius: 12px;"
+            b"  color: #e5e7eb;"
+            b"}"
+            b".dialog label, dialog label {"
+            b"  color: #e5e7eb;"
+            b"  background-color: transparent;"
+            b"  background-image: none;"
+            b"  text-shadow: none;"
+            b"}"
+            # The button classes KS adds based on the per-button `style`
+            # field: dialog-default (positive), dialog-error (cancel /
+            # destructive), dialog-info (neutral). We override them all.
+            b"button.dialog-default, .dialog-default {"
+            b"  background-color: #1e1e1e;"
+            b"  background-image: none;"
+            b"  border: 2px solid #22c55e;"
+            b"  border-radius: 12px;"
+            b"  color: #22c55e;"
+            b"  padding: 6px;"
+            b"  text-shadow: none;"
+            b"}"
+            b"button.dialog-default:active, .dialog-default:active {"
+            b"  background-color: #2a2a2a;"
+            b"}"
+            b"button.dialog-error, .dialog-error {"
+            b"  background-color: #1e1e1e;"
+            b"  background-image: none;"
+            b"  border: 2px solid #ef4444;"
+            b"  border-radius: 12px;"
+            b"  color: #ef4444;"
+            b"  padding: 6px;"
+            b"  text-shadow: none;"
+            b"}"
+            b"button.dialog-error:active, .dialog-error:active {"
+            b"  background-color: #2a2a2a;"
+            b"}"
+            b"button.dialog-info, .dialog-info {"
+            b"  background-color: #1e1e1e;"
+            b"  background-image: none;"
+            b"  border: 1px solid #94a3b8;"
+            b"  border-radius: 12px;"
+            b"  color: #e5e7eb;"
+            b"  padding: 6px;"
+            b"  text-shadow: none;"
+            b"}"
+            b"button.dialog-info:active, .dialog-info:active {"
+            b"  background-color: #2a2a2a;"
+            b"}"
+            # ── Catch-all for any dialog button whose style class we
+            # didn't list above (e.g. dialog-warning, dialog-secondary).
+            # Sets a sensible neutral dark base; specific class overrides
+            # above still win because of selector specificity.
+            b"dialog button {"
+            b"  background-color: #1e1e1e;"
+            b"  background-image: none;"
+            b"  border: 1px solid #94a3b8;"
+            b"  border-radius: 12px;"
+            b"  color: #e5e7eb;"
+            b"  padding: 6px;"
+            b"  text-shadow: none;"
+            b"}"
+            b"dialog button:active {"
+            b"  background-color: #2a2a2a;"
+            b"}"
+            # ── Splash screen dark bg ────────────────────────────────
+            # The splash panel doesn't render a card grid, so the
+            # theme-painted light grey bleeds through the area between
+            # its content widgets. Tag splash content with this class
+            # to force the qalam card-bg colour. Scoped: only the
+            # tagged element itself, NOT every descendant (descendants
+            # have their own cards / pills with explicit backgrounds).
+            b".qalam-splash-bg {"
+            b"  background-color: #1e1e1e;"
+            b"  background-image: none;"
+            b"}"
+        )
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        _install_theme_overrides_once._done = True
+    except Exception as e:
+        logging.exception("install theme overrides failed: %s", e)
+
+CSS_CARD = (
+    f"button {{"
+    f"  background: {CARD_BG};"
+    f"  border: 1px solid {CARD_BORDER};"
+    f"  border-radius: 12px;"
+    f"  padding: 4px;"
+    f"}}"
+    f" button:active {{ background: #2a2a2a; }}"
+)
+
+CSS_TEMP_CARD = (
+    f"box {{"
+    f"  background: {CARD_BG};"
+    f"  border: 1px solid {CARD_BORDER};"
+    f"  border-radius: 10px;"
+    f"  padding: 6px 10px;"
+    f"}}"
+)
 
 
 class Panel(MenuPanel):
     def __init__(self, screen, title, items=None):
         super().__init__(screen, title, items)
-        self.left_panel = None
-        self.devices = {}
-        self.graph_update = None
-        self.active_heater = None
-        self.h = self.f = 0
-        self.main_menu = Gtk.Grid(row_homogeneous=True, column_homogeneous=True, hexpand=True, vexpand=True)
-        scroll = self._gtk.ScrolledWindow()
-        self.numpad_visible = False
+        # Install global theme overrides (label-bg + dialog skin).
+        # Idempotent; first themed panel to load wins, but every panel
+        # installing the same rules is fine because GTK dedupes via the
+        # `_done` flag on this function.
+        _install_theme_overrides_once()
+        self.update_timer = None
+        self.led_on = False
+        self.sdbus_nm = None
+        self.labels = {}
 
-        logging.info("### Making MainMenu")
+        if NETWORK_AVAILABLE:
+            try:
+                self.sdbus_nm = SdbusNm(self._popup_cb)
+            except Exception:
+                pass
 
-        stats = self._printer.get_printer_status_data()["printer"]
-        if stats["temperature_devices"]["count"] > 0 or stats["extruders"]["count"] > 0:
-            self._gtk.reset_temp_color()
-        if self._screen.vertical_mode:
-            self.main_menu.attach(self.create_left_panel(), 0, 0, 1, 3)
-            self.labels['menu'] = self.arrangeMenuItems(items, 3, True)
-            scroll.add(self.labels['menu'])
-            self.main_menu.attach(scroll, 0, 3, 1, 2)
-        else:
-            self.main_menu.attach(self.create_left_panel(), 0, 0, 1, 1)
-            self.labels['menu'] = self.arrangeMenuItems(items, 2, True)
-            scroll.add(self.labels['menu'])
-            self.main_menu.attach(scroll, 1, 0, 1, 1)
-        self.content.add(self.main_menu)
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                       hexpand=True, vexpand=True,
+                       margin_start=6, margin_end=6,
+                       margin_top=4, margin_bottom=2)
 
-    def update_graph_visibility(self, force_hide=False):
-        if self.left_panel is None:
-            logging.info("No left panel")
+        # ── ROW 0 (conditional): "Now Printing" banner ───────────────
+        # Visible only during printing/paused. Tapping it jumps into
+        # the themed job_status panel. Lets the operator answer "what's
+        # printing right now?" without leaving the home screen.
+        self.print_banner = self._build_print_banner()
+        self.print_banner.set_no_show_all(True)
+        main.pack_start(self.print_banner, False, False, 0)
+
+        # ── ROW 1: Temperature cards ─────────────────────────────────
+        main.pack_start(self._build_temp_row(), False, False, 0)
+
+        # ── ROW 2: 2x3 action grid ──────────────────────────────────
+        main.pack_start(self._build_action_grid(), True, True, 0)
+
+        # ── ROW 3: Status bar ────────────────────────────────────────
+        main.pack_start(self._build_status_bar(), False, False, 0)
+
+        self.content.add(main)
+
+    # ══════════════════════════════════════════════════════════════════
+    # NOW PRINTING BANNER (only shown during printing/paused)
+    # ══════════════════════════════════════════════════════════════════
+
+    def _build_print_banner(self):
+        # Clickable banner — full width strip across the top.
+        btn = Gtk.Button()
+        btn.connect("clicked", self._on_banner_clicked)
+        # Bambu-yellow border to match the "active job" semantics —
+        # green is reserved for "ready" in the status dot.
+        self._apply_css(btn,
+            f"button {{ background: {CARD_BG};"
+            f" border: 2px solid #facc15;"
+            f" border-radius: 12px;"
+            f" padding: 4px 10px; }}"
+            f" button:active {{ background: #2a2a2a; }}")
+
+        row = Gtk.Box(spacing=10, hexpand=True)
+
+        # Left: progress %
+        self.labels['banner_pct'] = Gtk.Label()
+        self.labels['banner_pct'].set_markup(
+            f'<span size="x-large" weight="bold" color="#facc15">0%</span>')
+        self.labels['banner_pct'].set_halign(Gtk.Align.START)
+        row.pack_start(self.labels['banner_pct'], False, False, 0)
+
+        # Middle: filename (ellipsized)
+        self.labels['banner_file'] = Gtk.Label()
+        self.labels['banner_file'].set_markup(
+            f'<span size="medium" weight="bold" color="{WHITE}">--</span>')
+        self.labels['banner_file'].set_halign(Gtk.Align.START)
+        self.labels['banner_file'].set_ellipsize(Pango.EllipsizeMode.END)
+        self.labels['banner_file'].set_max_width_chars(28)
+        row.pack_start(self.labels['banner_file'], True, True, 0)
+
+        # Right: state pill ("PRINTING" / "PAUSED")
+        self.labels['banner_state'] = Gtk.Label()
+        self.labels['banner_state'].set_markup(
+            f'<span size="small" weight="bold" color="#facc15">PRINTING</span>')
+        self.labels['banner_state'].set_halign(Gtk.Align.END)
+        row.pack_end(self.labels['banner_state'], False, False, 0)
+
+        btn.add(row)
+        return btn
+
+    def _on_banner_clicked(self, w):
+        try:
+            self._screen.show_panel("job_status", _("Job Status"))
+        except Exception:
+            logging.exception("banner click → job_status failed")
+
+    def _refresh_banner(self):
+        """Show/hide the now-printing banner based on print_stats state."""
+        if not hasattr(self, 'print_banner'):
             return
-        count = 0
-        for device in self.devices:
-            visible = self._config.get_config().getboolean(f"graph {self._screen.connected_printer}",
-                                                           device, fallback=True)
-            self.devices[device]['visible'] = visible
-            self.labels['da'].set_showing(device, visible)
-            if visible:
-                count += 1
-                self.devices[device]['name'].get_style_context().add_class("graph_label")
-            else:
-                self.devices[device]['name'].get_style_context().remove_class("graph_label")
-        if count > 0 and not force_hide:
-            if self.labels['da'] not in self.left_panel:
-                self.left_panel.add(self.labels['da'])
-            self.labels['da'].queue_draw()
-            self.labels['da'].show()
-            if self.graph_update is None:
-                # This has a high impact on load
-                self.graph_update = GLib.timeout_add_seconds(5, self.update_graph)
-        elif self.labels['da'] in self.left_panel:
-            self.left_panel.remove(self.labels['da'])
-            if self.graph_update is not None:
-                GLib.source_remove(self.graph_update)
-                self.graph_update = None
-        return False
+        state = self._printer.state or ""
+        # KS exposes printing/paused as printer.state during a job.
+        is_active = state in ("printing", "paused")
+        if is_active:
+            try:
+                # progress 0..1 from virtual_sdcard
+                p = self._printer.get_stat("virtual_sdcard", "progress")
+                p = float(p) if p is not None else 0.0
+                pct = max(0, min(100, int(round(p * 100))))
+            except Exception:
+                pct = 0
+            try:
+                fname = self._printer.get_stat("print_stats", "filename") or ""
+                fname = fname.rsplit('.', 1)[0] if '.' in fname else fname
+            except Exception:
+                fname = ""
+            colour = "#facc15" if state == "paused" else "#22c55e"
+            label = "PAUSED" if state == "paused" else "PRINTING"
+            self.labels['banner_pct'].set_markup(
+                f'<span size="x-large" weight="bold" color="{colour}">{pct}%</span>')
+            self.labels['banner_file'].set_markup(
+                f'<span size="medium" weight="bold" color="{WHITE}">'
+                f'{GLib.markup_escape_text(fname or "—")}</span>')
+            self.labels['banner_state'].set_markup(
+                f'<span size="small" weight="bold" color="{colour}">{label}</span>')
+            self.print_banner.show()
+            self.print_banner.show_all()
+        else:
+            self.print_banner.hide()
+
+    # ══════════════════════════════════════════════════════════════════
+    # TEMP ROW — 3 cards
+    # ══════════════════════════════════════════════════════════════════
+
+    def _build_temp_row(self):
+        row = Gtk.Box(spacing=6, homogeneous=True)
+
+        for key, icon, name in [
+            ("hotend", "extruder", "Hotend"),
+            ("bed", "bed", "Bed"),
+            ("chamber", "heat-up", "Chamber"),
+        ]:
+            # Clickable button styled as a card
+            btn = Gtk.Button()
+            btn.connect("clicked", self._on_temp_clicked)
+            self._apply_css(btn,
+                            f"button {{ background: {CARD_BG};"
+                            f" border: 1px solid {CARD_BORDER};"
+                            f" border-radius: 10px; padding: 2px 8px; }}"
+                            f" button:active {{ background: #2a2a2a; }}")
+
+            inner = Gtk.Box(spacing=4, halign=Gtk.Align.CENTER)
+            img = self._gtk.Image(icon, self._gtk.img_scale * 0.5,
+                                  self._gtk.img_scale * 0.5)
+            inner.pack_start(img, False, False, 0)
+
+            lbl = Gtk.Label()
+            lbl.set_markup(
+                f'<span size="small" color="{DIM}">{name} </span>'
+                f'<span color="{WHITE}"><b>--</b></span>')
+            inner.pack_start(lbl, False, False, 0)
+
+            btn.add(inner)
+            self.labels[f'{key}_lbl'] = lbl
+            row.pack_start(btn, True, True, 0)
+
+        return row
+
+    def _on_temp_clicked(self, w):
+        # Route to themed temperature panel — tracking the legacy stock
+        # `temperature` panel was an oversight from when qalam_home was
+        # written (only qalam_bed_level + qalam_home existed at that time).
+        self._screen.show_panel("qalam_temperature", _("Temperature"))
+
+    # ══════════════════════════════════════════════════════════════════
+    # ACTION GRID — 2 rows x 3 cols
+    # ══════════════════════════════════════════════════════════════════
+
+    def _build_action_grid(self):
+        grid = Gtk.Grid(row_homogeneous=True, column_homogeneous=True,
+                        row_spacing=4, column_spacing=4,
+                        hexpand=True, vexpand=True)
+
+        actions = [
+            # Row 0
+            ("files",    _("Print"),    self._on_print,    0, 0),
+            ("move",     _("Move"),     self._on_move,     1, 0),
+            ("filament", _("Filament"), self._on_filament, 2, 0),
+            # Row 1
+            ("light",    _("LED"),      self._toggle_led,  0, 1),
+            ("network",  _("WiFi"),     self._on_wifi,     1, 1),
+            ("settings", _("More"),     self._on_more,     2, 1),
+        ]
+
+        for icon, label, cb, col, row in actions:
+            btn = self._gtk.Button(icon, label, None, self.bts * 1.0)
+            btn.connect("clicked", cb)
+            btn.set_hexpand(True)
+            btn.set_vexpand(True)
+            self._apply_css(btn, CSS_CARD)
+
+            if icon == "light":
+                self.led_btn = btn
+
+            grid.attach(btn, col, row, 1, 1)
+
+        return grid
+
+    # ══════════════════════════════════════════════════════════════════
+    # STATUS BAR
+    # ══════════════════════════════════════════════════════════════════
+
+    def _build_status_bar(self):
+        bar = Gtk.Box(spacing=6, margin_start=6, margin_end=10,
+                      margin_bottom=4)
+
+        # Green dot + state
+        self.labels['state'] = Gtk.Label()
+        self.labels['state'].set_markup(
+            f'<span color="{GREEN}">●</span>  '
+            f'<span size="small" color="{WHITE}">Ready</span>')
+        bar.pack_start(self.labels['state'], False, False, 0)
+
+        bar.pack_start(Gtk.Label(hexpand=True), True, True, 0)
+
+        # WiFi SSID
+        self.labels['wifi'] = Gtk.Label()
+        self.labels['wifi'].set_markup(
+            f'<span size="small" color="{DIM}">WiFi: --</span>')
+        bar.pack_end(self.labels['wifi'], False, False, 0)
+
+        # IP
+        self.labels['ip'] = Gtk.Label()
+        self.labels['ip'].set_markup(
+            f'<span size="small" color="{DIM}">--</span>')
+        bar.pack_end(self.labels['ip'], False, False, 8)
+
+        return bar
+
+    # ══════════════════════════════════════════════════════════════════
+    # NAVIGATION
+    # ══════════════════════════════════════════════════════════════════
+    # All routes below intentionally point at qalam_* themed panels.
+    # The earlier version of qalam_home routed Print → "gcodes",
+    # Move → "move", Filament → "extrude", More → default "menu" with
+    # custom items — bypassing the rest of the themed panel set as it
+    # was built. WiFi is the one exception: there's no themed
+    # qalam_network panel yet, so it stays on the stock `network`
+    # panel until/unless we build one.
+
+    def _on_print(self, w):
+        self._screen.show_panel("qalam_print", _("Print"))
+
+    def _on_move(self, w):
+        self._screen.show_panel("qalam_move", _("Move"))
+
+    def _on_filament(self, w):
+        self._screen.show_panel("qalam_filament", _("Filament"))
+
+    def _on_wifi(self, w):
+        # No themed qalam_network yet — keep stock network panel.
+        self._screen.show_panel("network", _("Network"))
+
+    def _on_more(self, w):
+        # Direct hop to the themed More menu — was previously going
+        # through the default `menu` loader with a hand-rolled items
+        # list, which mixed default + themed targets.
+        self._screen.show_panel("qalam_more", _("More"))
+
+    # ══════════════════════════════════════════════════════════════════
+    # LED
+    # ══════════════════════════════════════════════════════════════════
+
+    def _toggle_led(self, w):
+        self._screen._ws.klippy.gcode_script("TOGGLE_LED")
+        self.led_on = not self.led_on
+        self._style_led()
+
+    def _style_led(self):
+        if not hasattr(self, 'led_btn'):
+            return
+        if self.led_on:
+            self._apply_css(self.led_btn,
+                            f"button {{ background: {GREEN}; border: 1px solid {GREEN};"
+                            f" border-radius: 12px; }}"
+                            f" button:active {{ background: #16a34a; }}")
+        else:
+            self._apply_css(self.led_btn, CSS_CARD)
+
+    # ══════════════════════════════════════════════════════════════════
+    # LIVE UPDATES
+    # ══════════════════════════════════════════════════════════════════
 
     def activate(self):
-        if not self._printer.tempstore:
-            self._screen.init_tempstore()
-        self.update_graph_visibility()
+        if self.update_timer is None:
+            self.update_timer = GLib.timeout_add_seconds(2, self._tick)
 
     def deactivate(self):
-        if self.graph_update is not None:
-            GLib.source_remove(self.graph_update)
-            self.graph_update = None
-        if self.active_heater is not None:
-            self.hide_numpad()
+        if self.update_timer is not None:
+            GLib.source_remove(self.update_timer)
+            self.update_timer = None
 
-    def add_device(self, device):
-
-        logging.info(f"Adding device: {device}")
-
-        temperature = self._printer.get_stat(device, "temperature")
-        if temperature is None:
-            return False
-
-        devname = device.split()[1] if len(device.split()) > 1 else device
-        # Support for hiding devices by name
-        if devname.startswith("_"):
-            return False
-
-        if device.startswith("extruder"):
-            if self._printer.extrudercount > 1:
-                image = f"extruder-{device[8:]}" if device[8:] else "extruder-0"
-            else:
-                image = "extruder"
-            class_name = f"graph_label_{device}"
-            dev_type = "extruder"
-        elif device == "heater_bed":
-            image = "bed"
-            devname = "Heater Bed"
-            class_name = "graph_label_heater_bed"
-            dev_type = "bed"
-        elif device.startswith("heater_generic"):
-            self.h += 1
-            image = "heater"
-            class_name = f"graph_label_sensor_{self.h}"
-            dev_type = "sensor"
-        elif device.startswith("temperature_fan"):
-            self.f += 1
-            image = "fan"
-            class_name = f"graph_label_fan_{self.f}"
-            dev_type = "fan"
-        elif self._config.get_main_config().getboolean("only_heaters", False):
-            return False
-        else:
-            self.h += 1
-            image = "heat-up"
-            class_name = f"graph_label_sensor_{self.h}"
-            dev_type = "sensor"
-
-        rgb = self._gtk.get_temp_color(dev_type)
-
-        can_target = self._printer.device_has_target(device)
-        self.labels['da'].add_object(device, "temperatures", rgb, False, False)
-        if can_target:
-            self.labels['da'].add_object(device, "targets", rgb, False, True)
-        if self._show_heater_power and self._printer.device_has_power(device):
-            self.labels['da'].add_object(device, "powers", rgb, True, False)
-
-        name = self._gtk.Button(image, self.prettify(devname), None, self.bts, Gtk.PositionType.LEFT, 1)
-        name.connect("clicked", self.toggle_visibility, device)
-        name.set_alignment(0, .5)
-        name.get_style_context().add_class(class_name)
-        visible = self._config.get_config().getboolean(f"graph {self._screen.connected_printer}", device, fallback=True)
-        if visible:
-            name.get_style_context().add_class("graph_label")
-        self.labels['da'].set_showing(device, visible)
-
-        temp = self._gtk.Button(label="", lines=1)
-        find_widget(temp, Gtk.Label).set_ellipsize(False)
-        if can_target:
-            temp.connect("clicked", self.show_numpad, device)
-
-        self.devices[device] = {
-            "class": class_name,
-            "name": name,
-            "temp": temp,
-            "can_target": can_target,
-            "visible": visible
-        }
-
-        devices = sorted(self.devices)
-        pos = devices.index(device) + 1
-
-        self.labels['devices'].insert_row(pos)
-        self.labels['devices'].attach(name, 0, pos, 1, 1)
-        self.labels['devices'].attach(temp, 1, pos, 1, 1)
-        self.labels['devices'].show_all()
+    def _tick(self):
+        self._refresh_temps()
+        self._refresh_state()
+        self._refresh_banner()
+        self._refresh_net()
+        self._refresh_led()
         return True
 
-    def toggle_visibility(self, widget, device):
-        self.devices[device]['visible'] ^= True
-        logging.info(f"Graph show {self.devices[device]['visible']}: {device}")
+    def _refresh_temps(self):
+        self._set_temp("hotend", "Hotend", "extruder")
+        self._set_temp("bed", "Bed", "heater_bed")
+        for dev in self._printer.get_temp_devices():
+            if "chamber" in dev.lower():
+                t = self._printer.get_stat(dev, "temperature")
+                tgt = self._printer.get_stat(dev, "target")
+                if t is not None:
+                    val = f"{t:.0f}/{tgt:.0f}°" if tgt and tgt > 0 else f"{t:.0f}°"
+                    self.labels['chamber_lbl'].set_markup(
+                        f'<span size="small" color="{DIM}">Chamber </span>'
+                        f'<span color="{WHITE}"><b>{val}</b></span>')
+                break
 
-        section = f"graph {self._screen.connected_printer}"
-        if section not in self._config.get_config().sections():
-            self._config.get_config().add_section(section)
-        self._config.set(section, f"{device}", f"{self.devices[device]['visible']}")
-        self._config.save_user_config_options()
+    def _set_temp(self, key, name, device):
+        t = self._printer.get_stat(device, "temperature")
+        tgt = self._printer.get_stat(device, "target")
+        if t is not None:
+            val = f"{t:.0f}/{tgt:.0f}°" if tgt and tgt > 0 else f"{t:.0f}°"
+            self.labels[f'{key}_lbl'].set_markup(
+                f'<span size="small" color="{DIM}">{name} </span>'
+                f'<span color="{WHITE}"><b>{val}</b></span>')
 
-        self.update_graph_visibility()
+    def _refresh_state(self):
+        state = self._printer.state
+        colors = {"ready": GREEN, "idle": GREEN, "standby": GREEN,
+                  "printing": "#facc15", "paused": "#f97316",
+                  "error": "#ef4444", "shutdown": "#ef4444"}
+        c = colors.get(state, DIM)
+        name = (state or "unknown").title()
+        self.labels['state'].set_markup(
+            f'<span color="{c}">●</span>  '
+            f'<span size="small" color="{WHITE}">{name}</span>')
 
-    def change_target_temp(self, temp):
-        name = self.active_heater.split()[1] if len(self.active_heater.split()) > 1 else self.active_heater
-        temp = self.verify_max_temp(temp)
-        if temp is False:
+    def _refresh_net(self):
+        if not self.sdbus_nm:
             return
+        try:
+            ip = self.sdbus_nm.get_ip_address()
+            if ip and ip != "?":
+                self.labels['ip'].set_markup(
+                    f'<span size="small" color="{WHITE}">{ip}</span>')
+        except Exception:
+            pass
+        try:
+            ssid = None
+            if hasattr(self.sdbus_nm, 'get_connected_ssid'):
+                ssid = self.sdbus_nm.get_connected_ssid()
+            elif hasattr(self.sdbus_nm, 'wifi_ssid'):
+                ssid = self.sdbus_nm.wifi_ssid
+            if ssid:
+                self.labels['wifi'].set_markup(
+                    f'<span size="small" color="{WHITE}">WiFi: {ssid}</span>')
+        except Exception:
+            pass
 
-        if self.active_heater.startswith('extruder'):
-            self._screen._ws.klippy.set_tool_temp(self._printer.get_tool_number(self.active_heater), temp)
-        elif self.active_heater == "heater_bed":
-            self._screen._ws.klippy.set_bed_temp(temp)
-        elif self.active_heater.startswith('heater_generic '):
-            self._screen._ws.klippy.set_heater_temp(name, temp)
-        elif self.active_heater.startswith('temperature_fan '):
-            self._screen._ws.klippy.set_temp_fan_temp(name, temp)
-        else:
-            logging.info(f"Unknown heater: {self.active_heater}")
-            self._screen.show_popup_message(_("Unknown Heater") + " " + self.active_heater)
-        self._printer.set_stat(name, {"target": temp})
-        if self.numpad_visible:
-            self.hide_numpad()
-
-    def verify_max_temp(self, temp):
-        temp = int(temp)
-        max_temp = int(float(self._printer.get_config_section(self.active_heater)['max_temp']))
-        logging.debug(f"{temp}/{max_temp}")
-        if temp > max_temp:
-            self._screen.show_popup_message(_("Can't set above the maximum:") + f' {max_temp}')
-            return False
-        return max(temp, 0)
-
-    def pid_calibrate(self, temp):
-        heater = self.active_heater.split(' ', maxsplit=1)[-1]
-        if self.verify_max_temp(temp):
-            script = {"script": f"PID_CALIBRATE HEATER={heater} TARGET={temp}"}
-            self._screen._confirm_send_action(
-                None,
-                _("Initiate a PID calibration for:")
-                + f" {heater} @ {temp} ºC"
-                + "\n\n"
-                + _("It may take more than 5 minutes depending on the heater power."),
-                "printer.gcode.script",
-                script
-            )
-
-    def create_left_panel(self):
-
-        self.labels['devices'] = Gtk.Grid(vexpand=False)
-        self.labels['devices'].get_style_context().add_class('heater-grid')
-
-        name = Gtk.Label()
-        temp = Gtk.Label(label=_("Temp (°C)"))
-
-        self.labels['devices'].attach(name, 0, 0, 1, 1)
-        self.labels['devices'].attach(temp, 1, 0, 1, 1)
-
-        self.labels['da'] = HeaterGraph(self._screen, self._printer, self._gtk.font_size)
-
-        scroll = self._gtk.ScrolledWindow(steppers=False)
-        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroll.get_style_context().add_class('heater-list')
-        scroll.add(self.labels['devices'])
-
-        self.left_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.left_panel.add(scroll)
-
-        for d in self._printer.get_temp_devices():
-            self.add_device(d)
-
-        return self.left_panel
-
-    def hide_numpad(self, widget=None):
-        self.devices[self.active_heater]['name'].get_style_context().remove_class("button_active")
-        self.active_heater = None
-
-        if self._screen.vertical_mode:
-            if not self._gtk.ultra_tall:
-                self.update_graph_visibility(force_hide=False)
-            top = self.main_menu.get_child_at(0, 0)
-            bottom = self.main_menu.get_child_at(0, 2)
-            self.main_menu.remove(top)
-            self.main_menu.remove(bottom)
-            self.main_menu.attach(top, 0, 0, 1, 3)
-            self.main_menu.attach(self.labels["menu"], 0, 3, 1, 2)
-        else:
-            self.main_menu.remove_column(1)
-            self.main_menu.attach(self.labels["menu"], 1, 0, 1, 1)
-        self.main_menu.show_all()
-        self.numpad_visible = False
-        self._screen.base_panel.set_control_sensitive(False, control='back')
+    def _refresh_led(self):
+        try:
+            macro = self._printer.get_stat("gcode_macro TOGGLE_LED")
+            if macro:
+                new = bool(int(macro.get("led_state", 0)))
+                if new != self.led_on:
+                    self.led_on = new
+                    self._style_led()
+        except Exception:
+            pass
 
     def process_update(self, action, data):
-        if action != "notify_status_update":
-            return
-        for x in self._printer.get_temp_devices():
-            if x in data:
-                self.update_temp(
-                    x,
-                    self._printer.get_stat(x, "temperature"),
-                    self._printer.get_stat(x, "target"),
-                    self._printer.get_stat(x, "power"),
-                )
+        if action == "notify_status_update":
+            if "idle_timeout" in data or "print_stats" in data \
+                    or "virtual_sdcard" in data:
+                self._refresh_state()
+                self._refresh_banner()
 
-    def show_numpad(self, widget, device):
+    def _popup_cb(self, msg, level=3):
+        self._screen.show_popup_message(msg, level)
 
-        if self.active_heater is not None:
-            self.devices[self.active_heater]['name'].get_style_context().remove_class("button_active")
-        self.active_heater = device
-        self.devices[self.active_heater]['name'].get_style_context().add_class("button_active")
-
-        if "keypad" not in self.labels:
-            self.labels["keypad"] = Keypad(self._screen, self.change_target_temp, self.pid_calibrate, self.hide_numpad)
-        can_pid = self._printer.state not in ("printing", "paused") \
-            and self._screen.printer.config[self.active_heater]['control'] == 'pid'
-        self.labels["keypad"].show_pid(can_pid)
-        self.labels["keypad"].clear()
-
-        if self._screen.vertical_mode:
-            if not self._gtk.ultra_tall:
-                self.update_graph_visibility(force_hide=True)
-            top = self.main_menu.get_child_at(0, 0)
-            bottom = self.main_menu.get_child_at(0, 3)
-            self.main_menu.remove(top)
-            self.main_menu.remove(bottom)
-            self.main_menu.attach(top, 0, 0, 1, 2)
-            self.main_menu.attach(self.labels["keypad"], 0, 2, 1, 2)
-        else:
-            self.main_menu.remove_column(1)
-            self.main_menu.attach(self.labels["keypad"], 1, 0, 1, 1)
-        self.main_menu.show_all()
-        self.numpad_visible = True
-        self._screen.base_panel.set_control_sensitive(True, control='back')
-
-    def update_graph(self):
-        self.labels['da'].queue_draw()
-        return True
-
-    def back(self):
-        if self.numpad_visible:
-            self.hide_numpad()
-            return True
-        return False
+    @staticmethod
+    def _apply_css(widget, css_str):
+        try:
+            p = Gtk.CssProvider()
+            p.load_from_data(css_str.encode())
+            widget.get_style_context().add_provider(
+                p, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        except Exception:
+            pass

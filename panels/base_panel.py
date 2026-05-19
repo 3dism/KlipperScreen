@@ -19,6 +19,25 @@ except ImportError:
 
 
 class BasePanel(ScreenPanel):
+
+    # ── 3DISM PANEL RESCALE v3 — runtime adaptation for non-1024×600 LCDs ──
+    # Marker: _qalam_rescale_v3
+    def _scaled_h(self, h):
+        """Scale a hardcoded pixel height to the runtime screen.
+        Reference design: 1024×600. Extra 0.875 compression on <600 screens
+        compensates for non-text overhead (CSS padding, fixed spacing)."""
+        if not hasattr(self, '_qalam_h_scale'):
+            sh = getattr(self._screen, 'height', 600)
+            self._qalam_h_scale = 1.0 if sh >= 600 else (sh / 600.0) * 0.875
+        return int(h * self._qalam_h_scale) if h > 0 else h
+
+    def _scaled_w(self, w):
+        """Scale a hardcoded pixel width. Same compression rule as _scaled_h."""
+        if not hasattr(self, '_qalam_w_scale'):
+            sw = getattr(self._screen, 'width', 1024)
+            self._qalam_w_scale = 1.0 if sw >= 1024 else (sw / 1024.0) * 0.92
+        return int(w * self._qalam_w_scale) if w > 0 else w
+
     def __init__(self, screen, title=None):
         super().__init__(screen, title)
         self.current_panel = None
@@ -104,7 +123,7 @@ class BasePanel(ScreenPanel):
         for widget in self.control['battery_box']:
             widget.show()
 
-        self.titlebar = Gtk.Box(spacing=5, valign=Gtk.Align.CENTER)
+        self.titlebar = Gtk.Box(spacing=5, valign=Gtk.Align.CENTER, margin_top=self._scaled_h(10))  # 3DISM: bezel-clip fix (was 18; reduced to give content area more room on 800×480 LCDs)
         self.titlebar.get_style_context().add_class("title_bar")
         self.titlebar.add(self.control['temp_box'])
         self.titlebar.add(self.titlelbl)
