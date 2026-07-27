@@ -16,6 +16,7 @@ Copyright (C) 2026  3DISM
 
 import json as _json
 import logging
+import time as _time
 import urllib.request as _urlreq
 
 import gi
@@ -130,6 +131,7 @@ class Panel(ScreenPanel):
         # Operation state
         self.op_active   = False
         self.op_kind     = None     # "LOAD" or "UNLOAD"
+        self.op_started_at = 0.0    # 3DISM: grace window before trusting "idle"
         self.op_target_t = 0
         self.op_phase    = ""
         self.op_started_heating_only = True   # before macro starts moving
@@ -513,6 +515,7 @@ class Panel(ScreenPanel):
 
     def _switch_to_operation(self, kind, target_temp):
         self.op_active   = True
+        self.op_started_at = _time.time()
         self.op_kind     = kind
         self.op_target_t = target_temp
         self.op_phase    = ""
@@ -649,6 +652,12 @@ class Panel(ScreenPanel):
     # LIVE UPDATES
     # ===========================================================
     def activate(self):
+        # 3DISM: sync the view to the printer's real state immediately on
+        # entry, so re-opening the panel can never show a stale sequence.
+        try:
+            self._poll_op_state()
+        except Exception as e:
+            logging.debug("qalam_filament: activate sync failed: %s", e)
         if self.update_timer is None:
             self.update_timer = GLib.timeout_add_seconds(1, self._tick)
 
@@ -661,9 +670,12 @@ class Panel(ScreenPanel):
         self._refresh_temps()
         self._refresh_state()
         self._refresh_filament_sensor()
+        # 3DISM: poll unconditionally -- the panel must mirror printer state
+        # even when it thinks nothing is running (op finished while hidden,
+        # or was started from the console / Mainsail).
+        self._poll_op_state()
         if self.op_active:
             self._update_op_temp_now()
-            self._poll_op_state()
         return True
 
     # ----- read live state from QALAM_FILAMENT_STATE on every tick ------
@@ -703,6 +715,32 @@ class Panel(ScreenPanel):
             target_temp = float(st.get("target_temp", 0) or 0)
             completed   = int(st.get("completed", 0))
         except (TypeError, ValueError):
+            return
+
+        # ---- 3DISM 2026-07-26: SINGLE SOURCE OF TRUTH -------------------
+        # active: 0=idle, 1=loading, 2=unloading. Previously the view was
+        # driven only by phase_num/completed -- but an IDLE state
+        # (phase_num=0, completed=0, exactly what _QALAM_FS_RESET leaves
+        # behind) is indistinguishable from "heating", so leaving the panel
+        # mid-sequence stranded a fake "HEATING EXTRUDER" screen forever.
+        # Now the panel mirrors the printer: operation view iff the macro is
+        # really running, main view whenever it is not.
+        if active in (1, 2):
+            self.op_kind = "LOAD" if active == 1 else "UNLOAD"
+            if not self.op_active:
+                self.op_active = True
+                self.op_done   = False
+            if self.stack.get_visible_child_name() != "operation":
+                self.stack.set_visible_child_name("operation")
+        elif not completed:
+            # Truly idle. Ignore briefly right after a button press so the
+            # optimistic view isn't yanked away before the macro starts.
+            if _time.time() - self.op_started_at < 3.0:
+                return
+            if self.op_active or self.stack.get_visible_child_name() != "main":
+                self.op_active = False
+                self.op_done   = False
+                self.stack.set_visible_child_name("main")
             return
 
         # If the macro reported a target temp we didn't already know, sync.

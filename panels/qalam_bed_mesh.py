@@ -19,6 +19,7 @@ Copyright (C) 2026  3DISM
 
 import json as _json
 import logging
+import time as _time
 import urllib.request as _urlreq
 
 import gi
@@ -448,6 +449,7 @@ class Panel(ScreenPanel):
             self._exit_operation_view()
             return
         self.op_mode = "running"
+        self.op_started_at = _time.time()
         self._refresh_op_view()
 
     def _on_confirm_cancel(self, w):
@@ -457,6 +459,12 @@ class Panel(ScreenPanel):
     # LIVE UPDATES
     # ===========================================================
     def activate(self):
+        # 3DISM: sync to the printer's real state before the first tick so
+        # re-entering can never show a stale operation screen.
+        try:
+            self._poll_op_state()
+        except Exception as e:
+            logging.debug("qalam_bed_mesh: activate sync failed: %s", e)
         if self.update_timer is None:
             self.update_timer = GLib.timeout_add_seconds(1, self._tick)
         self._refresh_status_indicators()
@@ -513,9 +521,21 @@ class Panel(ScreenPanel):
         if active and self.op_mode != "running":
             self.op_pending = (pname or "?", int(tgt) if tgt else 0)
             self.op_mode = "running"
+            self.op_started_at = _time.time()
             self.op_active = True
             self._refresh_op_view()
             self.stack.set_visible_child_name("operation")
+
+        # 3DISM 2026-07-26: mirror the printer. Previously the view only
+        # exited on `completed`, so a mesh that ABORTED (error / state reset,
+        # active->0 with completed==0) stranded the operation screen forever
+        # -- same class of bug the filament panel had.
+        if (not active) and (not completed) and self.op_mode == "running":
+            if _time.time() - getattr(self, "op_started_at", 0.0) >= 3.0:
+                logging.info("qalam_bed_mesh: macro no longer active -- "
+                             "returning to main view")
+                self._exit_operation_view()
+            return
 
         if self.op_mode != "running":
             return
