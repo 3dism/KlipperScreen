@@ -16,7 +16,10 @@ Copyright (C) 2026  3DISM
 
 import json
 import logging
+import os
+import re
 import socket
+import subprocess
 import threading
 import urllib.error
 import urllib.request
@@ -97,6 +100,10 @@ DEVICE_INFO_PATH = "/etc/klipper-remote/device-info.json"
 CLOUD_API        = "https://3dismcloud.com"
 CLOUD_DOMAIN     = "3dismcloud.com"
 CLOUD_PAIR_URL   = "3dismcloud.com/pair"
+CONFIG_DIR       = "/etc/klipper-remote"
+FRPC_TOML        = "/etc/klipper-remote/frpc.toml"
+REMOTE_SERVICE   = "klipper-remote"
+PRINTER_DATA_DIRS = ("/home/qalam", "/home/biqu", "/home/pi", "/home/mks")
 
 
 class Panel(ScreenPanel):
@@ -378,6 +385,18 @@ class Panel(ScreenPanel):
                 "Run the 3DISM cloud installer first.")
             return
 
+        # A pairing code is only useful if we can also persist what comes
+        # back WITH it (see _persist_pairing_material). KlipperScreen runs
+        # as root on the 3DISM image; if it somehow does not, fail loudly
+        # rather than mint a code that strands the machine on a stale
+        # tunnel_id.
+        if not os.access(CONFIG_DIR, os.W_OK):
+            GLib.idle_add(
+                self._set_error,
+                "Cannot write %s.\n"
+                "Re-run the 3DISM cloud installer as root." % CONFIG_DIR)
+            return
+
         try:
             payload = json.dumps(
                 {"serial": serial, "tunnel_id": tunnel_id}).encode()
@@ -394,6 +413,7 @@ class Panel(ScreenPanel):
             expires_in = int(data.get("expires_in", 600))
             if not code:
                 raise ValueError("Server returned empty code")
+            self._persist_pairing_material(data, serial, tunnel_id)
             GLib.idle_add(self._show_code, code, expires_in)
         except urllib.error.URLError as e:
             reason = str(getattr(e, "reason", e))
@@ -402,6 +422,100 @@ class Panel(ScreenPanel):
                 f"Cannot reach 3DISM Cloud.\nCheck WiFi.\n{reason}")
         except Exception as e:
             GLib.idle_add(self._set_error, str(e))
+
+    def _persist_pairing_material(self, data, serial, cur_tunnel_id):
+        """Apply everything /api/pairing/request returns — not just the code.
+
+        The server mints a FRESH api_key + notify_token on every request, and
+        for a machine it has never registered it allocates a brand-new random
+        tunnel_id. Until 2026-07-29 this panel kept only `code` and discarded
+        the rest, so once the customer paired:
+          * frpc still served the OLD subdomain  -> the paired URL 404'd
+          * /etc/klipper-remote/api_key was stale -> heartbeat auth failed
+        (Hit in the field on QLM-3003 — the machines row and frpc disagreed.)
+        This mirrors what cloud-server/installer/install.sh does.
+
+        Returns the tunnel_id now in effect. Never raises: a failure here must
+        not swallow an otherwise-valid code, it is logged instead.
+        """
+        assigned = (data.get("assigned_tunnel_id") or "").strip()
+        api_key = (data.get("api_key") or "").strip()
+        notify = (data.get("notify_token") or "").strip()
+
+        def _write(path, text, mode):
+            with open(path, "w") as fh:
+                fh.write(text)
+            os.chmod(path, mode)
+
+        try:
+            if api_key:
+                _write("%s/api_key" % CONFIG_DIR, api_key, 0o600)
+            if notify:
+                _write("%s/notify_token" % CONFIG_DIR, notify, 0o600)
+                self._write_moonraker_secrets(serial, notify)
+            if not assigned:
+                return cur_tunnel_id
+            _write("%s/assigned_tunnel_id" % CONFIG_DIR, assigned + "\n", 0o644)
+            if assigned == cur_tunnel_id:
+                return cur_tunnel_id
+
+            # tunnel_id changed -> frpc must advertise the NEW subdomain, else
+            # the URL the customer gets after pairing resolves to nothing.
+            with open(FRPC_TOML) as fh:
+                toml = fh.read()
+            toml = re.sub(r"(?m)^(name\s*=\s*).*$",
+                          '\\1"%s-web"' % assigned, toml)
+            toml = re.sub(r"(?m)^(subdomain\s*=\s*).*$",
+                          '\\1"%s"' % assigned, toml)
+            _write(FRPC_TOML, toml, 0o600)
+            _write("%s/tunnel_id" % CONFIG_DIR, assigned + "\n", 0o644)
+
+            info = dict(self._load_device_info() or {})
+            info.update({
+                "serial": serial,
+                "tunnel_id": assigned,
+                "server": CLOUD_DOMAIN,
+                "url": "https://%s.%s" % (assigned, CLOUD_DOMAIN),
+            })
+            _write(DEVICE_INFO_PATH, json.dumps(info, indent=2), 0o644)
+            self._device = info
+
+            subprocess.run(["systemctl", "restart", REMOTE_SERVICE],
+                           timeout=45, check=False)
+            logging.info("remote_access: tunnel_id %s -> %s (frpc restarted)",
+                         cur_tunnel_id or "?", assigned)
+            return assigned
+        except Exception as e:
+            logging.error(
+                "remote_access: could not apply pairing material: %s", e)
+            return cur_tunnel_id
+
+    @staticmethod
+    def _write_moonraker_secrets(serial, notify_token):
+        """Keep the Moonraker webhook token in step with the notify_token.
+
+        Print-event emails authenticate per-machine; a stale token here means
+        the cloud silently drops this printer's notifications.
+        """
+        try:
+            import pwd
+            for home in PRINTER_DATA_DIRS:
+                pdata = "%s/printer_data" % home
+                if not os.path.isdir(pdata):
+                    continue
+                path = "%s/moonraker.secrets" % pdata
+                with open(path, "w") as fh:
+                    fh.write("[machine]\nserial = %s\n\n"
+                             "[webhook]\ntoken = %s\n" % (serial, notify_token))
+                os.chmod(path, 0o600)
+                try:
+                    st = os.stat(home)
+                    os.chown(path, st.st_uid, st.st_gid)
+                except Exception:
+                    pass
+                return
+        except Exception as e:
+            logging.warning("remote_access: moonraker.secrets not updated: %s", e)
 
     def _show_code(self, code, expires_in):
         # Format the code with a separating space if it's 6+ chars
