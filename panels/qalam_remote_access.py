@@ -448,11 +448,18 @@ class Panel(ScreenPanel):
             os.chmod(path, mode)
 
         try:
+            # Secrets are STAGED, not applied. The server keeps the new
+            # hashes on the pairing_codes row and only promotes them onto
+            # the machines row when the code is actually claimed, so
+            # writing them live here would break the heartbeat of an
+            # already-paired machine whose user pressed this button and
+            # then never finished a new pairing. _on_paired() promotes.
+            self._pending_serial = serial
             if api_key:
-                _write("%s/api_key" % CONFIG_DIR, api_key, 0o600)
+                _write("%s/api_key.pending" % CONFIG_DIR, api_key, 0o600)
             if notify:
-                _write("%s/notify_token" % CONFIG_DIR, notify, 0o600)
-                self._write_moonraker_secrets(serial, notify)
+                _write("%s/notify_token.pending" % CONFIG_DIR,
+                       notify, 0o600)
             if not assigned:
                 return cur_tunnel_id
             _write("%s/assigned_tunnel_id" % CONFIG_DIR, assigned + "\n", 0o644)
@@ -489,6 +496,32 @@ class Panel(ScreenPanel):
             logging.error(
                 "remote_access: could not apply pairing material: %s", e)
             return cur_tunnel_id
+
+    def _promote_pending_secrets(self):
+        """Move the staged pairing secrets into place once the code is claimed.
+
+        Called from _on_paired(). Before the claim the machines row still
+        authenticates with the PREVIOUS api_key, which is why these are staged
+        rather than written straight out by _persist_pairing_material().
+        """
+        serial = (getattr(self, "_pending_serial", "")
+                  or (self._device or {}).get("serial", ""))
+        try:
+            for name in ("api_key", "notify_token"):
+                pending = "%s/%s.pending" % (CONFIG_DIR, name)
+                live = "%s/%s" % (CONFIG_DIR, name)
+                if os.path.exists(pending):
+                    os.replace(pending, live)
+                    os.chmod(live, 0o600)
+            notify_path = "%s/notify_token" % CONFIG_DIR
+            if serial and os.path.exists(notify_path):
+                with open(notify_path) as fh:
+                    self._write_moonraker_secrets(serial, fh.read().strip())
+            logging.info("remote_access: pairing secrets promoted for %s",
+                         serial or "?")
+        except Exception as e:
+            logging.error(
+                "remote_access: could not promote pairing secrets: %s", e)
 
     @staticmethod
     def _write_moonraker_secrets(serial, notify_token):
@@ -595,6 +628,7 @@ class Panel(ScreenPanel):
             self._device = info
         except Exception:
             pass
+        self._promote_pending_secrets()
         # Give the user 2 s to see the success state, then back to status
         GLib.timeout_add_seconds(2, self._after_pair_success)
         return False
