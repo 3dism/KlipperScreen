@@ -102,6 +102,7 @@ class SdbusNm:
         self.wifi = self.wlan_device is not None
         self.monitor_connection = False
         self.wifi_state = -1
+        self.wifi_saw_need_auth = False
         self.popup = popup_callback
         if self.wlan_device.state == enums.DeviceState.UNMANAGED:
             self.popup(f"{iface_name} is not managed by NetworkManager and cannot be controlled by this app")
@@ -211,7 +212,23 @@ class SdbusNm:
             return None
         return AccessPoint(self.wlan_device.active_access_point)
 
+    def is_wifi_activated(self):
+        # True only when the device has completed association AND authentication
+        # AND IP configuration. Anything less is not a usable connection.
+        return bool(
+            self.wlan_device
+            and self.wlan_device.state == enums.DeviceState.ACTIVATED
+        )
+
     def get_connected_bssid(self):
+        # 3DISM 2026-08-10: gate on DEVICE STATE, not just the active AP.
+        # NetworkManager sets active_access_point as soon as the radio ASSOCIATES,
+        # which happens BEFORE the WPA handshake. With a wrong password the device
+        # associates, this returned a BSSID, and the panel printed "(Connected)"
+        # on a network that never authenticated -- and no IP ever appeared, which
+        # is what confused customers in the field.
+        if not self.is_wifi_activated():
+            return None
         return (
             self.get_connected_ap().hw_address
             if self.get_connected_ap() is not None
@@ -384,6 +401,49 @@ class SdbusNm:
     def toggle_wifi(self, enable):
         self.nm.wireless_enabled = enable
 
+    # NetworkManager device-state-reason codes we care about.
+    # 7 NO_SECRETS, 8 SUPPLICANT_DISCONNECT, 9 SUPPLICANT_CONFIG_FAILED,
+    # 10 SUPPLICANT_FAILED, 11 SUPPLICANT_TIMEOUT, 53 NEW_ACTIVATION.
+    WIFI_AUTH_REASONS = (7, 8, 9, 10, 11)
+
+    def get_state_reason(self):
+        # sdbus exposes state_reason as (state, reason); older versions may give
+        # a bare int. Normalise so a shape change cannot crash the panel.
+        try:
+            sr = self.wlan_device.state_reason
+        except Exception:
+            return None
+        if isinstance(sr, (tuple, list)):
+            return int(sr[-1]) if sr else None
+        try:
+            return int(sr)
+        except (TypeError, ValueError):
+            return None
+
+    # States that mean "an attempt is in flight". Coming back OUT of one of these
+    # to DISCONNECTED/FAILED without ever reaching ACTIVATED means the attempt failed.
+    CONNECTING_STATES = (
+        enums.DeviceState.PREPARE,
+        enums.DeviceState.CONFIG,
+        enums.DeviceState.NEED_AUTH,
+        enums.DeviceState.IP_CONFIG,
+        enums.DeviceState.IP_CHECK,
+        enums.DeviceState.SECONDARIES,
+    )
+
+    def describe_failure(self):
+        # Measured on CB1/H616 (2026-08-10): a wrong PSK walks CONFIG -> DISCONNECTED
+        # with state_reason 0, never touching NEED_AUTH or FAILED. So the reason code
+        # cannot be relied on -- the fact that an attempt collapsed is the real signal,
+        # and on this hardware a bad password is overwhelmingly the cause.
+        reason = self.get_state_reason()
+        logging.info(
+            f"WiFi attempt failed: state_reason={reason} need_auth={self.wifi_saw_need_auth}"
+        )
+        if self.wifi_saw_need_auth or reason in self.WIFI_AUTH_REASONS:
+            return _("Wrong password - tap the network and enter it again")
+        return _("Could not connect - check the password and try again")
+
     def monitor_connection_status(self):
         if not self.wlan_device:
             self.set_connection_monitoring(False)
@@ -412,9 +472,19 @@ class SdbusNm:
                 enums.DeviceState.DISCONNECTED,
                 enums.DeviceState.DEACTIVATING,
             ]:
-                self.popup(_("Network disconnected"), 2)
+                if self.wifi_state in self.CONNECTING_STATES:
+                    # We were mid-attempt and fell back to disconnected: that is a
+                    # FAILED join, not the user leaving a network. Saying "Network
+                    # disconnected" here is what let customers believe it had worked.
+                    self.popup(self.describe_failure(), 4)
+                else:
+                    self.popup(_("Network disconnected"), 2)
             elif state == enums.DeviceState.FAILED:
-                self.popup(_("Connection failed"))
+                self.popup(self.describe_failure(), 4)
+            if state == enums.DeviceState.NEED_AUTH:
+                self.wifi_saw_need_auth = True
+            elif state == enums.DeviceState.PREPARE:
+                self.wifi_saw_need_auth = False  # new attempt, clear the latch
             self.wifi_state = state
         return self.monitor_connection
 

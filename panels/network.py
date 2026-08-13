@@ -79,7 +79,7 @@ class Panel(ScreenPanel):
 
         self.labels['ip'] = Gtk.Label(hexpand=True)
         if self.interface is not None:
-            self.labels['ip'].set_text(f"IP: {self.sdbus_nm.get_ip_address()}")
+            self.labels['ip'].set_text(self._ip_text())
 
         self.reload_button = self._gtk.Button("refresh", None, "color1", self.bts)
         self.reload_button.set_no_show_all(True)
@@ -370,9 +370,18 @@ class Panel(ScreenPanel):
         self.content.show_all()
         self.show_add = True
 
+    def _ip_text(self):
+        # 3DISM 2026-08-10: "IP: ?" told customers nothing. When the WiFi device is
+        # not ACTIVATED there is genuinely no address, and saying so plainly stops
+        # people hunting for an IP on a printer that never joined the network.
+        ip = self.sdbus_nm.get_ip_address()
+        if not ip or ip == "?":
+            return _("IP: not connected")
+        return f"IP: {ip}"
+
     def update_all_networks(self):
         self.interface = self.sdbus_nm.get_primary_interface()
-        self.labels['ip'].set_text(f"IP: {self.sdbus_nm.get_ip_address()}")
+        self.labels['ip'].set_text(self._ip_text())
         nets = self.sdbus_nm.get_networks()
 
         current_bssids = {net['BSSID'] for net in nets if 'BSSID' in net}
